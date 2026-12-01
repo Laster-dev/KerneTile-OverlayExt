@@ -1,6 +1,7 @@
 #include <kt_overlay/overlay.hpp>
 #include <kt_overlay/vtable_hook.hpp>
 
+#include <ktui/widgets/widgets.hpp>
 #include <d3d9.h>
 #include <d3d9on12.h>
 #include <d3d11.h>
@@ -27,6 +28,73 @@ using D3D9EndSceneFn      = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*);
 using D3D9ResetFn         = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 using D3D9PresentFn       = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 
+class DrawListRenderBox final : public ktui::RenderBox {
+public:
+    explicit DrawListRenderBox(const DrawList* list) : m_list(list) {}
+
+    void perform_layout() override {
+        set_size(m_constraints.biggest());
+    }
+
+    bool hit_test(ktui::HitTestResult&, ktui::PointF) override {
+        return false; // 背景 2D 绘制层永不拦截鼠标点击
+    }
+
+    void trigger_repaint() { mark_needs_paint(); }
+
+    void paint(ktui::PaintContext& ctx) override {
+        if (!m_list) return;
+        for (const auto& cmd : m_list->commands()) {
+            switch (cmd.kind) {
+            case DrawList::Command::Kind::Rect:
+                ctx.draw_rect(ktui::Rect::from_xywh(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
+                              cmd.color, cmd.param0, cmd.thickness);
+                break;
+            case DrawList::Command::Kind::RectFilled:
+                ctx.draw_rect(ktui::Rect::from_xywh(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
+                              cmd.color, cmd.param0, 0.0f);
+                break;
+            case DrawList::Command::Kind::Circle: {
+                const float r = cmd.x1;
+                ctx.draw_rect(ktui::Rect::from_xywh(cmd.x0 - r, cmd.y0 - r, r * 2.0f, r * 2.0f),
+                              cmd.color, r, cmd.thickness);
+                break;
+            }
+            case DrawList::Command::Kind::Line:
+                ctx.draw_line(ktui::PointF{cmd.x0, cmd.y0}, ktui::PointF{cmd.x1, cmd.y1},
+                              cmd.color, cmd.thickness);
+                break;
+            case DrawList::Command::Kind::Text:
+                ctx.draw_text(cmd.text, ktui::PointF{cmd.x0, cmd.y0}, cmd.param0, cmd.color);
+                break;
+            }
+        }
+    }
+
+private:
+    const DrawList* m_list{nullptr};
+};
+
+class DrawListWidget final : public ktui::Widget {
+public:
+    explicit DrawListWidget(const DrawList* list, DrawListRenderBox** out_raw = nullptr)
+        : m_list(list), m_out_raw(out_raw) {}
+
+    [[nodiscard]] std::shared_ptr<ktui::RenderBox> create_render_node() override {
+        auto box = std::make_shared<DrawListRenderBox>(m_list);
+        if (m_out_raw) {
+            *m_out_raw = box.get();
+        }
+        return box;
+    }
+
+    void update_render_node(std::shared_ptr<ktui::RenderBox>) override {}
+
+private:
+    const DrawList* m_list{nullptr};
+    DrawListRenderBox** m_out_raw{nullptr};
+};
+
 struct OverlayRuntimeState {
     Config config{};
     std::atomic<bool> started{false};
@@ -48,6 +116,10 @@ struct OverlayRuntimeState {
 
     std::mutex render_mutex;
     ktui::DxOverlayHost overlay;
+    DrawList bg_draw_list;
+    bool prev_draw_list_non_empty{false};
+    DrawListRenderBox* bg_draw_box{nullptr};
+    bool ui_bound_via_set_ui{false};
     bool overlay_initialized{false};
     std::atomic<bool> overlay_visible{true};
     std::atomic<GraphicsApi> detected_api{GraphicsApi::Unknown};
@@ -170,6 +242,29 @@ HRESULT STDMETHODCALLTYPE Hooked_Dxgi11ResizeBuffers(
     return handle_dxgi_resize(g_State.dx11_resize_hook, sc, buffer_count, w, h, fmt, flags);
 }
 
+void invoke_on_init(GraphicsApi api) {
+    g_State.ui_bound_via_set_ui = false;
+    g_State.bg_draw_box = nullptr;
+    if (g_State.config.on_init) {
+        g_State.config.on_init(g_State.overlay, api);
+    }
+    if (!g_State.ui_bound_via_set_ui && !g_State.overlay.window()->root_render_box()) {
+        set_ui(nullptr);
+    }
+}
+
+void invoke_on_frame(GraphicsApi api) {
+    g_State.bg_draw_list.clear();
+    if (g_State.config.on_frame) {
+        g_State.config.on_frame(g_State.overlay, api);
+    }
+    const bool has_cmds = !g_State.bg_draw_list.commands().empty();
+    if (g_State.bg_draw_box && (has_cmds || g_State.prev_draw_list_non_empty)) {
+        g_State.bg_draw_box->trigger_repaint();
+    }
+    g_State.prev_draw_list_non_empty = has_cmds;
+}
+
 HRESULT handle_dxgi_present(
     kt_ext::VTableHook& hook, IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
     if (!g_State.shutting_down.load(std::memory_order_acquire)) {
@@ -195,7 +290,7 @@ HRESULT handle_dxgi_present(
                         init.d3d12.rtv_format = static_cast<uint32_t>(sd.BufferDesc.Format);
                         init.d3d12.frame_count = sd.BufferCount;
                         if (g_State.overlay.init(init)) {
-                            if (g_State.config.on_init) g_State.config.on_init(g_State.overlay, GraphicsApi::D3D12);
+                            invoke_on_init(GraphicsApi::D3D12);
                             g_State.overlay_initialized = true;
                         }
                     }
@@ -209,7 +304,7 @@ HRESULT handle_dxgi_present(
                                 D3D12_CPU_DESCRIPTOR_HANDLE rtv =
                                     g_State.d3d12_rtv_heap->GetCPUDescriptorHandleForHeapStart();
                                 rtv.ptr += static_cast<SIZE_T>(idx) * g_State.d3d12_rtv_stride;
-                                if (g_State.config.on_frame) g_State.config.on_frame(g_State.overlay, GraphicsApi::D3D12);
+                                invoke_on_frame(GraphicsApi::D3D12);
                                 kernetile::ExternalD3D12DrawParams p{};
                                 p.back_buffer = g_State.d3d12_backbuffers[idx].Get();
                                 p.rtv_handle = static_cast<uintptr_t>(rtv.ptr);
@@ -233,7 +328,7 @@ HRESULT handle_dxgi_present(
                     init.transparent_background = true;
                     init.d3d11.device = d11dev.Get();
                     if (g_State.overlay.init(init)) {
-                        if (g_State.config.on_init) g_State.config.on_init(g_State.overlay, GraphicsApi::D3D11);
+                        invoke_on_init(GraphicsApi::D3D11);
                         g_State.overlay_initialized = true;
                     }
                 }
@@ -241,7 +336,7 @@ HRESULT handle_dxgi_present(
                     g_State.overlay_visible.load(std::memory_order_relaxed)) {
                     ComPtr<ID3D11Texture2D> bb;
                     if (SUCCEEDED(sc->GetBuffer(0, IID_PPV_ARGS(&bb)))) {
-                        if (g_State.config.on_frame) g_State.config.on_frame(g_State.overlay, GraphicsApi::D3D11);
+                        invoke_on_frame(GraphicsApi::D3D11);
                         kernetile::ExternalD3D11DrawParams p{};
                         p.back_buffer = bb.Get();
                         p.save_and_restore_state = true;
@@ -284,13 +379,13 @@ void render_d3d9_overlay_on_device(IDirect3DDevice9* dev, bool wrap_begin_end) {
             init.transparent_background = true;
             init.d3d9.device = dev;
             if (g_State.overlay.init(init)) {
-                if (g_State.config.on_init) g_State.config.on_init(g_State.overlay, GraphicsApi::D3D9);
+                invoke_on_init(GraphicsApi::D3D9);
                 g_State.overlay_initialized = true;
             }
         }
     }
     if (g_State.overlay_initialized && g_State.overlay_visible.load(std::memory_order_relaxed)) {
-        if (g_State.config.on_frame) g_State.config.on_frame(g_State.overlay, GraphicsApi::D3D9);
+        invoke_on_frame(GraphicsApi::D3D9);
         if (wrap_begin_end) {
             if (SUCCEEDED(dev->BeginScene())) {
                 g_State.overlay.render_d3d9({true});
@@ -692,9 +787,33 @@ void stop() {
     }
     g_State.d3d12_backbuffers.clear();
     g_State.d3d12_rtv_heap.Reset();
+    g_State.bg_draw_box = nullptr;
+    g_State.bg_draw_list.clear();
+    g_State.prev_draw_list_non_empty = false;
+    g_State.ui_bound_via_set_ui = false;
     g_State.overlay.shutdown();
     g_State.overlay_initialized = false;
     g_State.started.store(false, std::memory_order_release);
+}
+
+void set_ui(ktui::WidgetPtr ui) {
+    g_State.bg_draw_box = nullptr;
+    auto bg_widget = std::make_shared<DrawListWidget>(&g_State.bg_draw_list, &g_State.bg_draw_box);
+    if (ui) {
+        g_State.overlay.set_content(ktui::ZStack {
+            .children = {
+                bg_widget,
+                std::move(ui)
+            }
+        });
+    } else {
+        g_State.overlay.set_content(bg_widget);
+    }
+    g_State.ui_bound_via_set_ui = true;
+}
+
+DrawList& background_draw_list() noexcept {
+    return g_State.bg_draw_list;
 }
 
 bool is_visible() noexcept {

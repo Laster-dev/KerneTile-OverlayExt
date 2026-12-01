@@ -16,11 +16,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         kt::overlay::Config cfg;
         cfg.toggle_key = VK_INSERT;
-        cfg.on_init = [](ktui::DxOverlayHost& host, kt::overlay::GraphicsApi api) {
-            host.set_content(ktui::Box {
+        cfg.on_init = [](ktui::DxOverlayHost&, kt::overlay::GraphicsApi api) {
+            kt::overlay::set_ui(ktui::Box {
                 .padding = ktui::EdgeInsets(16.0f),
                 .child = ktui::Text { .text = "Hello KerneTile Overlay!", .font_size = 16.0f }
             });
+        };
+        cfg.on_frame = [](ktui::DxOverlayHost&, kt::overlay::GraphicsApi) {
+            // 可选：像 ImGui::GetBackgroundDrawList() 一样每帧即时绘制 2D 图形
+            kt::overlay::background_draw_list().add_circle(640.0f, 360.0f, 16.0f, ktui::Color{0.2f, 0.9f, 1.0f, 0.8f});
         };
         kt::overlay::start(hModule, cfg);
     } else if (reason == DLL_PROCESS_DETACH && lpvReserved == nullptr) {
@@ -45,8 +49,9 @@ KerneTile-OverlayExt/
 ├── src/
 │   └── overlay.cpp        # DX9 / DX9on12 / DX11 / DX12 Hook + WndProc + DxOverlayHost 运行时
 ├── examples/
-│   ├── minimal_overlay/   # 极简开箱示例 DLL (~45 行)
-│   └── target_arena/      # 靶场训练游戏 + 完整 ESP/自瞄示例 DLL
+│   ├── minimal_overlay/     # 极简开箱示例 DLL (set_ui + background_draw_list)
+│   ├── manual_hook_dx11/    # 纯手动 Hook 示例 (直接调用 DxOverlayHost，对标 ImGui_ImplDX11)
+│   └── target_arena/        # 靶场训练游戏 + 完整 ESP/自瞄示例 DLL
 ├── tests/
 │   └── test_e2e_injection.cpp  # 自动化端到端注入验证
 └── CMakeLists.txt         # 导出 KerneTile::overlay_ext (自动 FetchContent 拉取 KerneTile)

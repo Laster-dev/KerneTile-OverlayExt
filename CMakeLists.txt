@@ -58,11 +58,17 @@ target_link_libraries(kt_overlay_ext PUBLIC
 # ==================== 示例与靶场 Demo (可选) ====================
 option(KT_OVERLAY_BUILD_EXAMPLES "Build MinimalOverlay and TargetArenaGame examples" ON)
 if (KT_OVERLAY_BUILD_EXAMPLES)
-    # 1. 极简开箱示例 DLL（~45 行代码，可注入任意 DX9/DX11/DX12 窗口）
+    # 1. 极简开箱示例 DLL（~55 行代码，含 set_ui + background_draw_list）
     add_library(MinimalOverlay SHARED
         examples/minimal_overlay/main.cpp
     )
     target_link_libraries(MinimalOverlay PRIVATE KerneTile::overlay_ext)
+
+    # 2. 纯手动 Hook 示例 DLL（不走内置 VTableHook，直接调用 ktui::DxOverlayHost）
+    add_library(ManualHookDX11Overlay SHARED
+        examples/manual_hook_dx11/main.cpp
+    )
+    target_link_libraries(ManualHookDX11Overlay PRIVATE ktui_pal kernetile_engine d3d11.lib dxgi.lib user32.lib)
 
     # 2. 靶场训练游戏 (内置 DLL 加载菜单与热键)
     add_executable(TargetArenaGame

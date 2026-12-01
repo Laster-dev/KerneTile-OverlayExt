@@ -13,8 +13,8 @@
 #include <wrl/client.h>
 
 #include "game_contract.hpp"
-#include "pattern_scan.hpp"
-#include "vtable_hook.hpp"
+#include <kt_overlay/pattern_scan.hpp>
+#include <kt_overlay/vtable_hook.hpp>
 
 #include <ktui/app/dx_overlay_host.hpp>
 #include <ktui/binding/binding.hpp>
